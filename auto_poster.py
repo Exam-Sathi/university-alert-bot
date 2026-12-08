@@ -50,7 +50,10 @@ BASELINE_KEEP_DAYS = int(os.environ.get("BASELINE_KEEP_DAYS") or 0)
 # A notice older than this is recorded as seen but never posted. The portals keep their whole back
 # catalogue on the page — RPSC still lists press notes from 2019 — and a link we have not happened
 # to record yet is not news just because it is new to us. 0 turns the check off.
-MAX_NOTICE_AGE_DAYS = int(os.environ.get("MAX_NOTICE_AGE_DAYS") or 15)
+# Three days: a notice a student reads on the channel should still be worth acting on, and an exam
+# date or a last date announced a fortnight ago usually is not. The bot reads the portals several
+# times a day, so anything genuinely new is seen well inside this window.
+MAX_NOTICE_AGE_DAYS = int(os.environ.get("MAX_NOTICE_AGE_DAYS") or 3)
 # Every portal is read from one computer in India now. The split existed because GitHub's
 # servers are turned away by RPSC and RSMSSB, so half the portals ran there and half here; two
 # runs meant two sets of history, and the hosted half published by email, which lost about a
