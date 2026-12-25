@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import json
 import html
 import time
@@ -112,7 +113,8 @@ TARGET_PORTALS = [
     {"uni": "RSMSSB", "label": "RSMSSB", "type": "News & Notice", "url": "https://rssb.rajasthan.gov.in/news"},
 
     # 7. UPSC (संघ लोक सेवा आयोग)
-    {"uni": "UPSC", "label": "UPSC", "type": "Recruitment Advertisement", "url": "https://www.upsc.gov.in/recruitment/recruitment-advertisement"},
+    {"uni": "UPSC", "label": "UPSC", "type": "Recruitment Advertisement", "url": "https://www.upsc.gov.in/recruitment/recruitment-advertisement",
+     "only": r"\.pdf"},  # the page's menu links read like notices ("Active Examinations"); the advertisements are PDFs
 
     # 8. SSC (कर्मचारी चयन आयोग). The notice board page is built by JavaScript, so the bot reads the API behind it.
     {"uni": "SSC", "label": "SSC", "type": "Notice Board", "url": "https://ssc.gov.in/home/notice-board", "reader": "ssc_api"},
@@ -145,19 +147,42 @@ def looks_like_notice(title, url):
     return bool(NOTICE_WORDS.search(title)) or any(word in title for word in HINDI_NOTICE_WORDS)
 
 
-def load_json(path, default):
-    if os.path.exists(path):
+class StateFileError(Exception):
+    """A saved file is missing or damaged, and guessing its contents would be worse than stopping."""
+
+
+def load_json(path, default, required=False):
+    """Reads a saved file. A damaged one stops the run instead of being treated as empty.
+
+    On 30 November 2026 the history could not be read, the bot carried on as if it had never seen
+    a notice, and three weeks of old notices went to the channel as new.
+    """
+    if not os.path.exists(path):
+        if required:
+            raise StateFileError(f"{path} is missing")
+        return default
+    try:
         with open(path, "r", encoding="utf-8") as f:
-            try:
-                return json.load(f)
-            except ValueError:
-                return default
-    return default
+            return json.load(f)
+    except ValueError as e:
+        raise StateFileError(f"{path} is damaged: {e}") from e
 
 
 def save_json(path, data):
-    with open(path, "w", encoding="utf-8") as f:
+    """Writes a complete copy beside the file, then swaps it in, so a power cut cannot leave half a file."""
+    temp = f"{path}.tmp"
+    with open(temp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    for attempt in range(5):
+        try:
+            os.replace(temp, path)
+            return
+        except PermissionError:  # Windows: an antivirus scan can hold the file for a moment
+            if attempt == 4:
+                raise
+            time.sleep(0.5)
 
 
 def academic_session(today=None):
@@ -180,6 +205,45 @@ def find_date(text):
         if found <= date.today():
             return found
     return None
+
+
+UPLOAD_STAMP = re.compile(r"_(20\d{2})(\d{2})(\d{2})\d{6,9}(?=\.\w+$)")
+
+
+NAMED_MONTH = re.compile(r"(?<!\d)(\d{1,2})(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*-?(?:20)?(\d{2})(?!\d)", re.IGNORECASE)
+MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+
+def find_date_in_url(url):
+    """The date in a file's name, for portals that print none.
+
+    "1529-15-12-2026.pdf", "551-30nov26.pdf", "..._20251122150957457.pdf".
+    """
+    name = url.split("?")[0].split("#")[0].rsplit("/", 1)[-1]
+    stamp = UPLOAD_STAMP.search(name)
+    if stamp:
+        year, month, day = stamp.groups()
+        return find_date(f"{day}-{month}-{year}")
+    named = NAMED_MONTH.search(name)
+    if named:
+        day, month, year = named.groups()
+        return find_date(f"{day}-{MONTHS.index(month.lower()) + 1}-20{year}")
+    return find_date(name)
+
+
+def posting_order(notices):
+    """Dated notices first, newest first; then the undated ones, one from each portal in turn.
+
+    Without this the first portal in the list is always served first, and a long queue there keeps
+    every other portal waiting.
+    """
+    dated = sorted((n for n in notices if n["date"]), key=lambda n: n["date"], reverse=True)
+    turn, undated = {}, []
+    for n in notices:
+        if not n["date"]:
+            turn[n["uni"]] = turn.get(n["uni"], 0) + 1
+            undated.append((turn[n["uni"]], n))
+    return dated + [n for _, n in sorted(undated, key=lambda pair: pair[0])]
 
 
 LEADING_DATE = re.compile(r"^\s*\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\s*[-–—|:,]*\s*")
@@ -211,6 +275,10 @@ def fetch_page(portal):
         res = requests.get(url, headers=headers, timeout=20, verify=False)
         if res.status_code != 200:
             print(f"⚠️ {portal['uni']} ({url}): HTTP {res.status_code}")
+            return None
+        # RPSC's firewall refuses with this page and a 200, which used to read as "no notices".
+        if len(res.text) < 5000 and "page can't be displayed" in res.text.replace("\u2019", "'").replace("&#39;", "'"):
+            print(f"⚠️ {portal['uni']} ({url}): blocked by the site's firewall")
             return None
         return res
     except Exception as e:
@@ -289,7 +357,7 @@ def fetch_notices_from_portal(portal):
                 full_url = f"{full_url}#{quote(title[:80])}"
         if not looks_like_notice(title, full_url):
             continue
-        notice_date = find_date(title) or find_date(row_text)
+        notice_date = find_date(title) or find_date(row_text) or find_date_in_url(full_url)
         notices.append(make_notice(portal, strip_leading_date(title), full_url, notice_date))
     return notices
 
@@ -632,7 +700,7 @@ def notify_admin(text):
 
 
 def main():
-    history = load_json(HISTORY_FILE, [])
+    history = load_json(HISTORY_FILE, [], required=not BASELINE)
     attempts = load_json(ATTEMPTS_FILE, {})
     seen = set(history)
 
@@ -682,6 +750,8 @@ def main():
             history.extend(n["url"] for n in stale)
             seen.update(n["url"] for n in stale)
             save_json(HISTORY_FILE, history)
+
+    new_notices = posting_order(new_notices)
 
     print(f"कुल नोटिस लिंक्स: {len(notices)} | नए नोटिस: {len(new_notices)} | "
           f"पुराने (छोड़े गए): {len(stale)} | पहले से पोस्ट (छोड़े गए): {len(repeats)} | "
@@ -771,4 +841,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except StateFileError as e:
+        print(f"❌ Stopped, nothing was posted: {e}")
+        if not DRY_RUN:
+            notify_admin(f"🛑 <b>Notice bot stopped</b>\n{html.escape(str(e))}\nNothing is posted until the file is restored from git.")
+        sys.exit(1)
